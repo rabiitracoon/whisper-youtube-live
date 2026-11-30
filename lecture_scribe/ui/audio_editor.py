@@ -713,7 +713,8 @@ class AudioEditorDialog(QDialog):
         worker.completed.connect(thread.quit)
         worker.cancelled.connect(thread.quit)
         worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
+        # The worker is freed on the GUI thread when _on_auto_thread_finished drops
+        # it; worker.deleteLater would delete it on the worker thread and crash.
         thread.finished.connect(self._on_auto_thread_finished)
         self._auto_thread = thread
         self._auto_worker = worker
