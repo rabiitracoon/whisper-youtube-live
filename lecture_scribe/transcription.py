@@ -7,7 +7,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, local
 from typing import Callable, Iterable
 
 from .audio_edit import map_edited_time_to_original
@@ -279,6 +279,9 @@ def transcribe_audio(
         range_text = f"{len(normalized_ranges)}개 강의 구간"
     initial_prompt = _build_initial_prompt(prompt_terms)
 
+    # Only the CUDA backend yields segments while it transcribes; the others
+    # report progress themselves and return the finished list.
+    segments_stream = False
     if is_qwen_model(model_name):
         raw_segments, full_duration, detected_language, probability = _transcribe_qwen(
             audio_path, model_name, language, prompt_terms, clip_timestamps,
@@ -288,8 +291,10 @@ def transcribe_audio(
         raw_segments, full_duration, detected_language, probability = _transcribe_mlx(
             audio_path, video, model_name, language, compute_type, clip_timestamps,
             initial_prompt, range_text, timestamp_map, vad_filter, log,
+            progress, cancel_event,
         )
     else:
+        segments_stream = True
         raw_segments, full_duration, detected_language, probability = _transcribe_cuda(
             audio_path, video, model_name, language, compute_type, beam_size,
             clip_timestamps, initial_prompt, range_text, timestamp_map, vad_filter,
@@ -340,7 +345,7 @@ def transcribe_audio(
                     compression_ratio=_optional_float(raw, "compression_ratio"),
                 )
             )
-        if progress:
+        if progress and segments_stream:
             completed = sum(
                 max(0.0, min(raw_end, end) - start) for start, end in normalized_ranges
             )
@@ -365,14 +370,81 @@ def transcribe_audio(
     )
 
 
+# mlx_whisper reports progress only through a tqdm bar over mel frames. The bar
+# is swapped for _MlxProgressBar so a long transcription can report progress and
+# notice cancellation; threads without a reporter keep the real tqdm.
+_MLX_FRAMES_PER_SECOND = 100  # 16 kHz audio, hop length 160
+_mlx_reporter = local()
+_mlx_tqdm_lock = Lock()
+_mlx_tqdm_installed = False
+
+
+class _MlxProgressBar:
+    def __init__(self, *args, **kwargs):
+        self._reporter = getattr(_mlx_reporter, "callback", None)
+        self._real = None
+        if self._reporter is None:
+            import tqdm as real_tqdm
+
+            self._real = real_tqdm.tqdm(*args, **kwargs)
+        self._total = max(1, int(kwargs.get("total") or 1))
+        self._done = 0
+
+    def __enter__(self):
+        if self._real is not None:
+            self._real.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        if self._real is not None:
+            return self._real.__exit__(*exc)
+        return False
+
+    def update(self, count=1):
+        if self._real is not None:
+            return self._real.update(count)
+        self._done = min(self._total, self._done + max(0, int(count)))
+        self._reporter(self._done / self._total, self._done / _MLX_FRAMES_PER_SECOND)
+        return None
+
+
+class _MlxTqdmModule:
+    tqdm = _MlxProgressBar
+
+
+def _install_mlx_progress() -> None:
+    global _mlx_tqdm_installed
+    with _mlx_tqdm_lock:
+        if _mlx_tqdm_installed:
+            return
+        import mlx_whisper  # noqa: F401  (loads mlx_whisper.transcribe)
+
+        # If mlx_whisper is laid out differently, skip progress, not transcription.
+        module = sys.modules.get("mlx_whisper.transcribe")
+        if module is None or not hasattr(module, "tqdm"):
+            return
+        module.tqdm = _MlxTqdmModule
+        _mlx_tqdm_installed = True
+
+
 def _transcribe_mlx(
     audio_path: Path, video: VideoInfo, model_name: str, language: str,
     compute_type: str, clip_timestamps: str | list[float],
     initial_prompt: str | None, range_text: str,
     timestamp_map: tuple[tuple[float, float], ...], vad_filter: bool,
-    log: LogCallback | None,
+    log: LogCallback | None, progress: ProgressCallback | None = None,
+    cancel_event: Event | None = None,
 ) -> tuple[Iterable[object], float, str, float]:
     import mlx_whisper
+
+    _install_mlx_progress()
+
+    def report(fraction: float, seconds: float) -> None:
+        if cancel_event and cancel_event.is_set():
+            raise TranscriptionCancelled("사용자가 전사를 취소했습니다.")
+        if progress:
+            # Keep the last slice for converting and saving the segments.
+            progress(min(0.99, fraction * 0.99), f"전사 중 · {format_duration(seconds)}")
 
     model_repo = resolve_mlx_model(model_name)
     if log:
@@ -382,13 +454,19 @@ def _transcribe_mlx(
             log("반복 억제를 적용하며, 결과 시간은 원본 영상 위치로 다시 연결합니다.")
         if vad_filter:
             log("쉬는 시간 편집 단계의 Silero VAD 결과를 사용하고 Whisper 반복 억제를 적용합니다.")
-    result = mlx_whisper.transcribe(
-        str(audio_path), path_or_hf_repo=model_repo, task="transcribe",
-        language=None if language == "auto" else language, temperature=0.0,
-        condition_on_previous_text=False, initial_prompt=initial_prompt,
-        clip_timestamps=clip_timestamps, word_timestamps=False,
-        fp16=compute_type != "float32", verbose=None,
-    )
+    _mlx_reporter.callback = report
+    try:
+        # verbose=False turns the tqdm bar on, which _MlxProgressBar turns into
+        # progress reports for this thread.
+        result = mlx_whisper.transcribe(
+            str(audio_path), path_or_hf_repo=model_repo, task="transcribe",
+            language=None if language == "auto" else language, temperature=0.0,
+            condition_on_previous_text=False, initial_prompt=initial_prompt,
+            clip_timestamps=clip_timestamps, word_timestamps=False,
+            fp16=compute_type != "float32", verbose=False,
+        )
+    finally:
+        _mlx_reporter.callback = None
     raw_segments = result.get("segments", [])
     duration = _audio_duration(audio_path) or max(
         (float(item.get("end", 0)) for item in raw_segments),
