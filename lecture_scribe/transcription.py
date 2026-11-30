@@ -419,7 +419,11 @@ def _install_mlx_progress() -> None:
             return
         import mlx_whisper  # noqa: F401  (loads mlx_whisper.transcribe)
 
-        sys.modules["mlx_whisper.transcribe"].tqdm = _MlxTqdmModule
+        # If mlx_whisper is laid out differently, skip progress, not transcription.
+        module = sys.modules.get("mlx_whisper.transcribe")
+        if module is None or not hasattr(module, "tqdm"):
+            return
+        module.tqdm = _MlxTqdmModule
         _mlx_tqdm_installed = True
 
 
