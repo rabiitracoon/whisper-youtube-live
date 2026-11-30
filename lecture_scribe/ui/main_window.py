@@ -2004,7 +2004,10 @@ class MainWindow(QMainWindow):
         if completed is not None:
             completed.connect(self._on_worker_completed)
         worker.finished.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
+        # No worker.deleteLater here: that deletes the Python-owned worker on the
+        # worker thread while the GUI thread still holds it, which segfaults in
+        # Shiboken. Dropping our reference in _on_thread_finished frees it on the
+        # GUI thread instead.
         thread.finished.connect(self._on_thread_finished)
         self._background.append((thread, worker))
         thread.start()
