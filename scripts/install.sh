@@ -42,4 +42,5 @@ else
 fi
 
 .venv/bin/python scripts/verify_install.py
-print "설치 완료. run.command를 더블클릭해 실행하세요."
+scripts/make_mac_app.sh
+print "설치 완료. 'Lecture Scribe.app'(또는 run.command)을 더블클릭해 실행하세요."

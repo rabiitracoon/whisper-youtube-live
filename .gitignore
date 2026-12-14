@@ -16,3 +16,5 @@ settings.json
 artifacts/
 tools/
 *.log
+logs/
+Lecture Scribe.app/
