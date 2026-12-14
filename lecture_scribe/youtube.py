@@ -137,6 +137,7 @@ def download_audio(
     log: LogCallback | None = None,
     cancel_event: Event | None = None,
     live_snapshot: bool = False,
+    live_stop_event: Event | None = None,
 ) -> Path:
     from yt_dlp import YoutubeDL
     from yt_dlp.utils import DownloadError
@@ -153,6 +154,7 @@ def download_audio(
                     cancel_event=cancel_event,
                     media_label="오디오",
                     live_snapshot=live_snapshot,
+                    live_stop_event=live_stop_event,
                 )
             ],
         }
@@ -217,6 +219,7 @@ def download_video(
     log: LogCallback | None = None,
     cancel_event: Event | None = None,
     live_snapshot: bool = False,
+    live_stop_event: Event | None = None,
 ) -> Path:
     """Download a maximum-1080p video with audio and merge it as MP4."""
     from yt_dlp import YoutubeDL
@@ -235,6 +238,7 @@ def download_video(
                     cancel_event=cancel_event,
                     media_label="영상",
                     live_snapshot=live_snapshot,
+                    live_stop_event=live_stop_event,
                 )
             ],
         }
@@ -336,30 +340,41 @@ def _progress_hook(
     cancel_event: Event | None,
     media_label: str = "미디어",
     live_snapshot: bool = False,
+    live_stop_event: Event | None = None,
 ) -> Callable[[dict], None]:
-    # Fragment count of each stream when its download began, i.e. the live edge.
-    live_edges: dict[str, int] = {}
+    # Fragment count of each stream when the user asked to stop following the
+    # broadcast (or when the download began, if that was asked earlier).
+    stop_edges: dict[str, int] = {}
 
     def hook(data: dict) -> None:
         if cancel_event and cancel_event.is_set():
             raise DownloadCancelled("사용자가 다운로드를 취소했습니다.")
         if live_snapshot and data.get("fragment_count"):
-            edge = live_edges.setdefault(
-                str(data.get("filename")), int(data["fragment_count"])
-            )
+            count = int(data["fragment_count"])
             done = int(data.get("fragment_index") or 0)
-            if done > edge:
-                # yt-dlp follows a running broadcast until it ends. Its fragment
-                # downloader treats KeyboardInterrupt on a live stream as "stop
-                # here and finalize the file", which is the only supported way
-                # to end the download at the point that was live when we began.
-                raise KeyboardInterrupt
+            if live_stop_event is not None and live_stop_event.is_set():
+                edge = stop_edges.setdefault(str(data.get("filename")), count)
+                if done > edge:
+                    # yt-dlp follows a running broadcast until it ends. Its fragment
+                    # downloader treats KeyboardInterrupt on a live stream as "stop
+                    # here and finalize the file", which is the only supported way
+                    # to end the download early at the point the user chose.
+                    raise KeyboardInterrupt
+                if progress and data.get("status") == "downloading":
+                    progress(
+                        min(1.0, done / edge),
+                        f"라이브 {media_label} 마무리 중 · 조각 {min(done, edge)}/{edge}",
+                    )
+                return
             if progress and data.get("status") == "downloading":
                 speed = data.get("_speed_str", "").strip()
-                detail = f"라이브 {media_label} 다운로드 중 · 조각 {min(done, edge)}/{edge}"
-                if speed:
-                    detail += f" · {speed}"
-                progress(min(1.0, done / edge), detail)
+                if done + 1 >= count:
+                    detail = f"라이브 {media_label} 실시간으로 이어 받는 중 · 조각 {done}"
+                else:
+                    detail = f"라이브 {media_label} 따라잡는 중 · 조각 {done}/{count}"
+                    if speed:
+                        detail += f" · {speed}"
+                progress(min(1.0, done / count), detail)
             return
         if not progress:
             return

@@ -7,6 +7,7 @@ import unittest
 import wave
 from types import SimpleNamespace
 from pathlib import Path
+from threading import Event
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -198,21 +199,34 @@ class UrlTests(unittest.TestCase):
             self.assertTrue(ydl.call_args.args[0]["live_from_start"])
             self.assertFalse(leftover.exists())
 
-    def test_live_snapshot_stops_at_the_live_edge_seen_at_start(self) -> None:
+    def test_live_download_keeps_following_the_broadcast(self) -> None:
         updates: list[tuple[float, str]] = []
         hook = _progress_hook(
             lambda ratio, detail: updates.append((ratio, detail)),
             None,
             "오디오",
             live_snapshot=True,
+            live_stop_event=Event(),
         )
         base = {"status": "downloading", "filename": "a.mp4"}
         hook({**base, "fragment_index": 1, "fragment_count": 4})
-        # The broadcast keeps growing, but the stop point must not move.
-        hook({**base, "fragment_index": 4, "fragment_count": 9})
-        self.assertEqual(updates[-1][0], 1.0)
+        self.assertIn("따라잡는 중", updates[-1][1])
+        # Passing the edge seen at start no longer ends the download.
+        hook({**base, "fragment_index": 9, "fragment_count": 9})
+        hook({**base, "fragment_index": 10, "fragment_count": 10})
+        self.assertIn("실시간으로 이어 받는 중", updates[-1][1])
+
+    def test_live_download_stops_where_the_user_asked(self) -> None:
+        stop = Event()
+        hook = _progress_hook(None, None, "오디오", live_snapshot=True, live_stop_event=stop)
+        base = {"status": "downloading", "filename": "a.mp4"}
+        hook({**base, "fragment_index": 5, "fragment_count": 6})
+        stop.set()
+        # The stop point is the live edge when the request arrived; it must not move.
+        hook({**base, "fragment_index": 6, "fragment_count": 6})
+        hook({**base, "fragment_index": 6, "fragment_count": 9})
         with self.assertRaises(KeyboardInterrupt):
-            hook({**base, "fragment_index": 5, "fragment_count": 9})
+            hook({**base, "fragment_index": 7, "fragment_count": 9})
 
 
 
