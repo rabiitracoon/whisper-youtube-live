@@ -18,6 +18,7 @@ Intel Mac, Linux, NVIDIA GPU가 없는 Windows는 현재 GPU 전사를 지원하
 - Silero VAD를 이용한 긴 비음성 구간 자동 감지
 - 쉬는 시간을 동일하게 제거한 H.264/AAC `edited_lecture.mp4` 선택 저장
 - Windows NVIDIA NVENC 및 macOS Apple VideoToolbox 하드웨어 전용 인코딩
+- 진행 중인 YouTube 라이브는 지금까지 방송된 부분부터 받고, 방송이 끝날 때까지 이어서 받기 (**여기까지만 받기**로 언제든 마무리)
 - `checkpoint.json`을 이용한 다운로드·편집·전사·노트 단계 재개
 - 강의명 기반 AI 전문용어 생성 및 Whisper `initial_prompt` 자동 적용
 - 강의용·주식방송용 등 원하는 개수의 프롬프트 슬롯 저장 및 작업별 선택

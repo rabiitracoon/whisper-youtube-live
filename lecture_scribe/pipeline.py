@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from threading import Event
@@ -69,6 +69,7 @@ def run_pipeline(
     edit_audio: AudioEditCallback | None = None,
     review_transcript: ReviewCallback | None = None,
     target_stage: str = "all",
+    live_stop_event: Event | None = None,
 ) -> PipelineResult:
     if target_stage not in {*PIPELINE_STAGES, "all"}:
         raise ValueError(f"지원하지 않는 작업 단계입니다: {target_stage}")
@@ -105,13 +106,14 @@ def run_pipeline(
         if video.is_live:
             if not settings.live_snapshot:
                 raise RuntimeError(
-                    "아직 진행 중인 라이브 방송입니다. ‘진행 중인 라이브는 지금까지 방송된 "
-                    "부분만 가져오기’를 켜거나 방송이 끝난 뒤 다시 시도해주세요."
+                    "아직 진행 중인 라이브 방송입니다. ‘진행 중인 라이브도 끝까지 이어 받기’를 "
+                    "켜거나 방송이 끝난 뒤 다시 시도해주세요."
                 )
             if log:
                 log(
                     "진행 중인 라이브 방송입니다. 지금까지 방송된 "
-                    f"약 {format_duration(video.duration)} 분량만 가져옵니다."
+                    f"약 {format_duration(video.duration)} 분량을 먼저 받고, 방송이 끝날 때까지 "
+                    "이어서 받습니다. ‘여기까지만 받기’를 누르면 그 시점까지로 마무리합니다."
                 )
     else:
         emit(3, "파일 확인", "선택한 영상 또는 음성 파일을 읽는 중입니다.")
@@ -120,7 +122,11 @@ def run_pipeline(
         if settings.keep_video and not local_media.has_video:
             raise ValueError("음성 파일에는 ‘쉬는 시간을 뺀 영상도 보관하기’를 사용할 수 없습니다.")
     clip_start, clip_end = _resolve_clip_range(
-        settings.clip_start_seconds, settings.clip_end_seconds, video, log
+        settings.clip_start_seconds,
+        settings.clip_end_seconds,
+        # A followed broadcast keeps growing, so its current length is no limit.
+        replace(video, duration=0.0) if video.is_live else video,
+        log,
     )
     job_dir, state = _resolve_job(
         Path(settings.output_dir), video, target_stage, log
@@ -180,7 +186,13 @@ def run_pipeline(
                     log=log,
                     cancel_event=cancel_event,
                     live_snapshot=video.is_live,
+                    live_stop_event=live_stop_event,
                 )
+        if video.is_live:
+            video = _with_downloaded_duration(video, audio_path)
+            state["video"] = asdict(video)
+            if log:
+                log(f"라이브 다운로드를 마쳤습니다. 받은 분량: 약 {format_duration(video.duration)}")
         artifacts = {"original_audio": audio_path.name}
         if settings.keep_video:
             if video_path and video_path.exists():
@@ -202,6 +214,7 @@ def run_pipeline(
                         log=log,
                         cancel_event=cancel_event,
                         live_snapshot=video.is_live,
+                        live_stop_event=live_stop_event,
                     )
             artifacts["original_video"] = video_path.name
         _mark_stage(
@@ -803,6 +816,23 @@ def _build_prompt(
             transcript=transcript_text,
         ),
     )
+
+
+def _with_downloaded_duration(video: VideoInfo, media_path: Path) -> VideoInfo:
+    """Replace a live broadcast's early length estimate with what was downloaded."""
+    try:
+        import av
+
+        with av.open(str(media_path)) as container:
+            stream = next((item for item in container.streams if item.type == "audio"), None)
+            duration = 0.0
+            if stream is not None and stream.duration is not None and stream.time_base is not None:
+                duration = float(stream.duration * stream.time_base)
+            elif container.duration:
+                duration = float(container.duration / av.time_base)
+    except Exception:  # A probe failure keeps the estimate; editing reads the real length.
+        return video
+    return replace(video, duration=duration) if duration > 0 else video
 
 
 def _resolve_clip_range(

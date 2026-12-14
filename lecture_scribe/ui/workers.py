@@ -35,6 +35,7 @@ class PipelineWorker(QObject):
         self.settings = settings
         self.target_stage = target_stage
         self.cancel_event = Event()
+        self.live_stop_event = Event()
         self._audio_edit_event = Event()
         self._audio_exclusions: tuple[tuple[float, float], ...] | None = None
         self._review_event = Event()
@@ -52,6 +53,7 @@ class PipelineWorker(QObject):
                 edit_audio=self._await_audio_edit,
                 review_transcript=self._await_review,
                 target_stage=self.target_stage,
+                live_stop_event=self.live_stop_event,
             )
             self.result.emit(value)
         except (
@@ -73,6 +75,10 @@ class PipelineWorker(QObject):
         self.cancel_event.set()
         self._audio_edit_event.set()
         self._review_event.set()
+
+    def finish_live(self) -> None:
+        """Stop following a running broadcast and continue with what was received."""
+        self.live_stop_event.set()
 
     def submit_audio_edit(
         self, exclusions: tuple[tuple[float, float], ...] | None

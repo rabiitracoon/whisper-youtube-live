@@ -649,11 +649,13 @@ class MainWindow(QMainWindow):
         self.keep_audio_check = QCheckBox("가져온 원본 오디오도 보관하기")
         self.keep_audio_check.setChecked(self.settings.keep_audio)
         self.use_time_range_check = QCheckBox("영상의 일부만 가져오기")
-        self.live_snapshot_check = QCheckBox("진행 중인 라이브는 지금까지 부분만")
+        self.live_snapshot_check = QCheckBox("진행 중인 라이브도 끝까지 이어 받기")
         self.live_snapshot_check.setChecked(self.settings.live_snapshot)
         self.live_snapshot_check.setToolTip(
-            "아직 끝나지 않은 YouTube 라이브 링크를 넣으면 방송 시작부터 지금 시점까지만 "
-            "받아 전사합니다. 끄면 방송이 끝난 뒤에만 가져올 수 있습니다."
+            "아직 끝나지 않은 YouTube 라이브 링크를 넣으면 방송 시작부터 지금까지를 먼저 받고, "
+            "방송이 이어지는 동안 계속 이어서 받습니다. 방송이 끝나면 자동으로 다음 단계로 "
+            "넘어가고, ‘여기까지만 받기’를 누르면 그 시점까지로 마무리합니다. "
+            "끄면 방송이 끝난 뒤에만 가져올 수 있습니다."
         )
         for index, check in enumerate(
             [
@@ -928,9 +930,16 @@ class MainWindow(QMainWindow):
         controls.setSpacing(8)
         self.cancel_button = self._button("잠시 멈추기", "SecondaryButton")
         self.cancel_button.clicked.connect(self._cancel_pipeline)
+        self.finish_live_button = self._button("여기까지만 받기", "SecondaryButton")
+        self.finish_live_button.setToolTip(
+            "라이브를 더 따라가지 않고, 지금까지 받은 부분으로 다음 단계를 진행합니다."
+        )
+        self.finish_live_button.clicked.connect(self._finish_live_download)
+        self.finish_live_button.setVisible(False)
         self.log_toggle = self._button("자세히 보기", "GhostButton")
         self.log_toggle.setCheckable(True)
         controls.addWidget(self.cancel_button)
+        controls.addWidget(self.finish_live_button)
         controls.addStretch(1)
         controls.addWidget(self.log_toggle)
         layout.addLayout(controls)
@@ -961,6 +970,8 @@ class MainWindow(QMainWindow):
         self.detail_label.setVisible(mode in {"running", "review", "stopped"})
         self.cancel_button.setVisible(running)
         self.cancel_button.setEnabled(running)
+        if not running:
+            self.finish_live_button.setVisible(False)
         self.review_panel.setVisible(mode == "review")
         self.result_panel.setVisible(mode == "done")
         defaults = {
@@ -1492,8 +1503,34 @@ class MainWindow(QMainWindow):
             self.detail_label.setText("현재 작업을 안전하게 멈추고 있어요.")
             self._append_pipeline_log("작업 중지를 요청했습니다.")
 
+    @Slot()
+    def _finish_live_download(self) -> None:
+        worker = self.pipeline_worker
+        if worker is None:
+            return
+        worker.finish_live()
+        self.finish_live_button.setEnabled(False)
+        self.finish_live_button.setText("마무리하는 중…")
+        self._append_pipeline_log("라이브 이어 받기를 멈추고 지금까지 받은 부분으로 진행합니다.")
+
+    def _update_finish_live_button(self, stage: str, detail: str) -> None:
+        worker = self.pipeline_worker
+        following = (
+            worker is not None
+            and stage in {"원본 다운로드", "원본 영상 다운로드"}
+            and detail.startswith("라이브 ")
+            and not worker.live_stop_event.is_set()
+        )
+        if following:
+            self.finish_live_button.setText("여기까지만 받기")
+            self.finish_live_button.setEnabled(True)
+            self.finish_live_button.setVisible(True)
+        elif worker is None or not worker.live_stop_event.is_set() or not detail.startswith("라이브 "):
+            self.finish_live_button.setVisible(False)
+
     @Slot(int, str, str)
     def _on_pipeline_progress(self, percent: int, stage: str, detail: str) -> None:
+        self._update_finish_live_button(stage, detail)
         self.progress_bar.setValue(percent)
         self.percent_label.setText(f"{percent}%")
         info = STAGE_INFO.get(stage)
@@ -1680,6 +1717,7 @@ class MainWindow(QMainWindow):
             button.setEnabled(True)
         self.cancel_button.setEnabled(False)
         self.cancel_button.setVisible(False)
+        self.finish_live_button.setVisible(False)
         self.pipeline_worker = None
         if self._status_mode in {"running", "review"}:
             # No result/cancel/error arrived; never leave a live-looking panel behind.
