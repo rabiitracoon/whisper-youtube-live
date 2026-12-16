@@ -7,6 +7,11 @@ from threading import Event
 from typing import Callable
 
 
+# A jump in frame timestamps longer than this is a hole in the recording, not
+# timestamp jitter.
+TIMELINE_GAP_SECONDS = 0.1
+
+
 class WaveformCancelled(RuntimeError):
     pass
 
@@ -154,7 +159,12 @@ def detect_long_non_speech(
     sample_rate = 16_000
     chunk_samples = max(sample_rate * 60, sample_rate * int(chunk_seconds))
     speech_ranges: list[tuple[float, float]] = []
-    processed_samples = 0
+    # Live recordings can have holes in their timeline: the broadcast stopped
+    # sending for a while, or a fragment was missed at the live edge. The audio
+    # is analyzed in contiguous segments, each placed at its timestamp, so the
+    # detected times line up with the waveform and the rendered edit.
+    segment_start = 0.0
+    segment_analyzed = 0
     pending_parts: list[object] = []
     pending_samples = 0
     options = VadOptions(
@@ -169,11 +179,11 @@ def detect_long_non_speech(
             raise AutoDetectionCancelled("자동 인식을 중지했습니다.")
 
     def analyze(samples) -> None:
-        nonlocal processed_samples
+        nonlocal segment_analyzed
         check_cancelled()
         if samples.size == 0:
             return
-        offset = processed_samples / sample_rate
+        offset = segment_start + segment_analyzed / sample_rate
         for item in get_speech_timestamps(
             samples.astype(np.float32, copy=False),
             options,
@@ -185,9 +195,10 @@ def detect_long_non_speech(
                     offset + float(item["end"]) / sample_rate,
                 )
             )
-        processed_samples += int(samples.size)
+        segment_analyzed += int(samples.size)
         if progress:
-            ratio = min(0.99, processed_samples / max(1.0, range_end * sample_rate))
+            position = segment_start + segment_analyzed / sample_rate
+            ratio = min(0.99, position / max(1.0, range_end))
             progress(ratio, f"음성 활동 분석 중 · {ratio:.0%}")
 
     def append_frame(frame) -> None:
@@ -210,24 +221,47 @@ def detect_long_non_speech(
         pending_parts = [remainder] if remainder.size else []
         pending_samples = int(remainder.size)
 
+    def append_resampled(resampled) -> None:
+        for converted_frame in resampled if isinstance(resampled, list) else [resampled]:
+            if converted_frame is not None:
+                append_frame(converted_frame)
+
+    def flush_pending() -> None:
+        nonlocal pending_parts, pending_samples
+        if pending_parts:
+            analyze(np.concatenate(pending_parts))
+        pending_parts = []
+        pending_samples = 0
+
+    def new_resampler():
+        return av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+
     with av.open(str(audio_path)) as container:
         stream = next((item for item in container.streams if item.type == "audio"), None)
         if stream is None:
             raise RuntimeError("자동 인식할 오디오 스트림을 찾지 못했습니다.")
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+        resampler = new_resampler()
+        expected_time: float | None = None
         for frame in container.decode(stream):
             check_cancelled()
-            converted = resampler.resample(frame)
-            for converted_frame in converted if isinstance(converted, list) else [converted]:
-                if converted_frame is not None:
-                    append_frame(converted_frame)
-        flushed = resampler.resample(None)
-        for flushed_frame in flushed if isinstance(flushed, list) else [flushed]:
-            if flushed_frame is not None:
-                append_frame(flushed_frame)
+            frame_rate = float(frame.sample_rate or stream.codec_context.sample_rate or 48_000)
+            if frame.time is not None:
+                frame_time = float(frame.time)
+            else:
+                frame_time = expected_time if expected_time is not None else 0.0
+            if expected_time is None:
+                segment_start = frame_time
+            elif frame_time - expected_time > TIMELINE_GAP_SECONDS:
+                append_resampled(resampler.resample(None))
+                flush_pending()
+                resampler = new_resampler()
+                segment_start = frame_time
+                segment_analyzed = 0
+            expected_time = frame_time + float(frame.samples) / frame_rate
+            append_resampled(resampler.resample(frame))
+        append_resampled(resampler.resample(None))
 
-    if pending_parts:
-        analyze(np.concatenate(pending_parts))
+    flush_pending()
     check_cancelled()
     candidates = find_long_non_speech_ranges(
         speech_ranges,
@@ -315,8 +349,13 @@ def render_edited_audio(
     cancel_event: Event | None = None,
     progress: Callable[[float], None] | None = None,
 ) -> Path:
-    """Render kept lecture clips into one contiguous 16 kHz mono lossless FLAC."""
+    """Render kept lecture clips into one contiguous 16 kHz mono lossless FLAC.
+
+    A hole in the source timeline inside a kept range becomes silence of the same
+    length, so times in the edited audio map back to the original exactly.
+    """
     import av
+    import numpy as np
 
     if not included_ranges:
         raise ValueError("편집본에 남길 강의 구간이 없습니다.")
@@ -337,6 +376,7 @@ def render_edited_audio(
             range_index = 0
             next_pts = 0
             last_progress_second = -1
+            expected_time = 0.0
 
             def encode_frame(frame) -> None:
                 nonlocal next_pts
@@ -346,14 +386,42 @@ def render_edited_audio(
                 for packet in output_stream.encode(frame):
                     target.mux(packet)
 
+            def encode_resampled(resampled) -> None:
+                for converted_frame in resampled if isinstance(resampled, list) else [resampled]:
+                    if converted_frame is not None:
+                        encode_frame(converted_frame)
+
+            def encode_silence(seconds: float) -> None:
+                remaining = int(round(seconds * 16_000))
+                while remaining > 0:
+                    count = min(remaining, 16_000 * 10)
+                    silence = av.AudioFrame.from_ndarray(
+                        np.zeros((1, count), dtype=np.int16), format="s16", layout="mono"
+                    )
+                    silence.sample_rate = 16_000
+                    encode_frame(silence)
+                    remaining -= count
+
             for frame in source.decode(input_stream):
                 if cancel_event and cancel_event.is_set():
                     raise WaveformCancelled("사용자가 편집본 저장을 취소했습니다.")
                 sample_rate = float(
                     frame.sample_rate or input_stream.codec_context.sample_rate or 48_000
                 )
-                frame_start = float(frame.time or 0.0)
+                frame_start = float(frame.time) if frame.time is not None else expected_time
                 frame_end = frame_start + float(frame.samples) / sample_rate
+                if frame_start - expected_time > TIMELINE_GAP_SECONDS:
+                    missing = sum(
+                        max(0.0, min(frame_start, end) - max(expected_time, start))
+                        for start, end in included_ranges
+                    )
+                    if missing > 0:
+                        encode_resampled(resampler.resample(None))
+                        resampler = av.AudioResampler(
+                            format="s16", layout="mono", rate=16_000
+                        )
+                        encode_silence(missing)
+                expected_time = max(expected_time, frame_end)
                 midpoint = (frame_start + frame_end) / 2
                 while (
                     range_index < len(included_ranges)
@@ -364,21 +432,13 @@ def render_edited_audio(
                     break
                 start, end = included_ranges[range_index]
                 if start <= midpoint < end:
-                    converted = resampler.resample(frame)
-                    frames = converted if isinstance(converted, list) else [converted]
-                    for converted_frame in frames:
-                        if converted_frame is not None:
-                            encode_frame(converted_frame)
+                    encode_resampled(resampler.resample(frame))
                 progress_second = int(max(0.0, frame_start))
                 if progress and progress_second != last_progress_second:
                     last_progress_second = progress_second
                     progress(min(1.0, frame_start / max(1.0, source_duration)))
 
-            flushed = resampler.resample(None)
-            flushed_frames = flushed if isinstance(flushed, list) else [flushed]
-            for flushed_frame in flushed_frames:
-                if flushed_frame is not None:
-                    encode_frame(flushed_frame)
+            encode_resampled(resampler.resample(None))
             for packet in output_stream.encode(None):
                 target.mux(packet)
         partial_path.replace(output_path)

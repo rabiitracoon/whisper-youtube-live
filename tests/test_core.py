@@ -12,6 +12,8 @@ import sys
 from unittest.mock import MagicMock, patch
 
 from lecture_scribe.audio_edit import (
+    detect_long_non_speech,
+    render_edited_audio,
     build_included_ranges,
     cuts_to_segments,
     find_long_non_speech_ranges,
@@ -608,6 +610,69 @@ class AudioEditTests(unittest.TestCase):
             [(0, 100), (110, 200)], [], 0, 200
         )
         self.assertEqual(refined, ())
+
+    @staticmethod
+    def _write_audio_with_hole(path: Path, parts: list[tuple[float, float]]) -> None:
+        """Write a 16 kHz tone whose timeline only has audio during ``parts``."""
+        import av
+        import numpy as np
+        from fractions import Fraction
+
+        rate = 16_000
+        with av.open(str(path), mode="w") as container:
+            stream = container.add_stream("flac", rate=rate)
+            stream.layout = "mono"
+            for start, end in parts:
+                pts = int(start * rate)
+                stop = int(end * rate)
+                while pts < stop:
+                    count = min(4_096, stop - pts)
+                    tone = (np.sin(np.arange(pts, pts + count) * 0.05) * 8_000).astype(np.int16)
+                    frame = av.AudioFrame.from_ndarray(
+                        tone.reshape(1, -1), format="s16", layout="mono"
+                    )
+                    frame.sample_rate = rate
+                    frame.pts = pts
+                    frame.time_base = Fraction(1, rate)
+                    for packet in stream.encode(frame):
+                        container.mux(packet)
+                    pts += count
+            for packet in stream.encode(None):
+                container.mux(packet)
+
+    def test_auto_detection_places_audio_after_a_timeline_hole(self) -> None:
+        import numpy as np
+
+        def speech_everywhere_with_sound(samples, _options, sampling_rate):
+            if float(np.abs(samples).max(initial=0.0)) < 0.01:
+                return []
+            return [{"start": 0, "end": int(samples.size)}]
+
+        with tempfile.TemporaryDirectory() as directory:
+            audio = Path(directory) / "live.mka"
+            # A live recording that stopped sending between 200 s and 300 s.
+            self._write_audio_with_hole(audio, [(0, 200), (300, 500)])
+            with patch(
+                "faster_whisper.vad.get_speech_timestamps", speech_everywhere_with_sound
+            ):
+                candidates = detect_long_non_speech(audio, 0, 500)
+        self.assertEqual(len(candidates), 1)
+        self.assertAlmostEqual(candidates[0][0], 202, delta=0.5)
+        self.assertAlmostEqual(candidates[0][1], 298, delta=0.5)
+
+    def test_render_fills_a_timeline_hole_inside_a_kept_range_with_silence(self) -> None:
+        import av
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "live.mka"
+            self._write_audio_with_hole(source, [(0, 4), (7, 10)])
+            output = Path(directory) / "edited.flac"
+            # Keep 1-2 s and 6-9 s: one second of the 4-7 s hole is kept.
+            render_edited_audio(source, output, ((1, 2), (6, 9)), 10)
+            with av.open(str(output)) as container:
+                stream = container.streams.audio[0]
+                samples = sum(frame.samples for frame in container.decode(stream))
+        self.assertAlmostEqual(samples / 16_000, 4.0, delta=0.05)
 
 
 class VideoEditTests(unittest.TestCase):
