@@ -41,7 +41,7 @@ Intel Mac, Linux, NVIDIA GPU가 없는 Windows는 현재 GPU 전사를 지원하
 1. Finder에서 [`install.command`](./install.command)를 더블클릭합니다.
 2. macOS가 실행을 막으면 파일을 우클릭하고 **열기**를 선택합니다.
 3. 설치가 끝나면 [`run.command`](./run.command)를 실행합니다.
-   설치기가 프로젝트 폴더에 `Lecture Scribe.app`도 만들어 둡니다. 이 앱을 더블클릭하면 터미널 창 없이 앱 화면만 열리며, Dock에 끌어 두고 써도 됩니다. `run.command`로 실행해도 앱을 띄운 뒤 터미널 창은 자동으로 닫힙니다. 실행 기록은 `logs/app.log`에 남습니다. 처음 실행할 때 macOS가 데스크탑 폴더 접근을 물으면 허용해주세요. 프로젝트 폴더를 옮긴 뒤에는 `scripts/make_mac_app.sh`로 앱을 다시 만드세요.
+   설치기가 프로젝트 폴더에 `Lecture Scribe.app`도 만들어 둡니다. 이 앱을 더블클릭하면 터미널 창 없이 앱 화면만 열리며, Dock에 끌어 두고 써도 됩니다. `run.command`로 실행해도 앱을 띄운 뒤 터미널 창은 자동으로 닫힙니다(터미널의 데스크탑 접근 권한으로 바로 실행하므로 가장 확실한 방법입니다). 실행 기록은 `logs/app.log`에 남습니다. `Lecture Scribe.app`은 데스크탑 폴더 접근 권한이 따로 필요합니다. 접근할 수 없다는 알림이 뜨면 **시스템 설정 > 개인정보 보호 및 보안 > 파일 및 폴더**에서 Lecture Scribe의 데스크탑 폴더 접근을 켜세요. 앱을 다시 만들면 이 권한을 다시 허용해야 할 수 있습니다. 프로젝트 폴더를 옮긴 뒤에는 `scripts/make_mac_app.sh`로 앱을 다시 만드세요.
 
 터미널에서는 다음과 같이 실행할 수 있습니다.
 

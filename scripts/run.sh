@@ -8,13 +8,26 @@ if [[ ! -x .venv/bin/python ]]; then
   "$PROJECT_ROOT/scripts/install.sh"
 fi
 
-# Start through the app bundle so no Terminal window stays open with the app.
-APP="$PROJECT_ROOT/Lecture Scribe.app"
-LAUNCHER="$APP/Contents/MacOS/LectureScribe"
-if [[ ! -x "$LAUNCHER" ]] || ! grep -qF "PROJECT_ROOT=${(q)PROJECT_ROOT}" "$LAUNCHER"; then
-  "$PROJECT_ROOT/scripts/make_mac_app.sh" >/dev/null
-fi
-open "$APP"
+# Start the app directly from here rather than through "Lecture Scribe.app":
+# Terminal already has access to the Desktop folder, while the app bundle has to
+# be granted it separately and fails silently without it. The app runs in its
+# own session, so closing this Terminal window below does not stop it.
+mkdir -p logs
+LOG="$PROJECT_ROOT/logs/app.log"
+print -r -- "---- $(date '+%Y-%m-%d %H:%M:%S') 시작 (run.command) ----" >> "$LOG"
+.venv/bin/python - "$LOG" <<'PY'
+import subprocess
+import sys
+
+with open(sys.argv[1], "ab") as log:
+    subprocess.Popen(
+        [".venv/bin/python", "app.py"],
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=log,
+        start_new_session=True,
+    )
+PY
 
 # Close the Terminal window this script was opened in. The closer runs in its own
 # session, off this window's tty, and waits until this script has exited, so

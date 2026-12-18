@@ -24,6 +24,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSDesktopFolderUsageDescription</key><string>Lecture Scribe는 데스크탑에 있는 프로젝트 폴더에서 실행되고 결과를 저장합니다.</string>
 </dict>
 </plist>
 PLIST
@@ -50,7 +51,12 @@ if [[ ! -x .venv/bin/python ]]; then
   /usr/bin/osascript -e 'display alert "Lecture Scribe가 아직 설치되지 않았습니다." message "install.command를 먼저 실행해주세요."' >/dev/null 2>&1
   exit 1
 fi
-print "---- $(date '+%Y-%m-%d %H:%M:%S') 시작 ----" >> "$LOG"
+# Without access to the project folder (macOS Privacy > Files and Folders) the
+# log cannot be written; say so instead of quitting without a word.
+if ! print -r -- "---- $(date '+%Y-%m-%d %H:%M:%S') 시작 ----" >> "$LOG" 2>/dev/null; then
+  /usr/bin/osascript -e 'display alert "Lecture Scribe가 프로젝트 폴더에 접근할 수 없습니다." message "시스템 설정 > 개인정보 보호 및 보안 > 파일 및 폴더에서 Lecture Scribe의 데스크탑 폴더 접근을 켜거나, run.command로 실행해주세요."' >/dev/null 2>&1
+  exit 1
+fi
 exec .venv/bin/python app.py >> "$LOG" 2>&1
 LAUNCHER
 chmod +x "$CONTENTS/MacOS/LectureScribe"
@@ -72,6 +78,9 @@ if [[ -f "$ICON_SVG" ]] && command -v qlmanage >/dev/null && command -v iconutil
   } || print "앱 아이콘을 만들지 못했습니다. 기본 아이콘으로 계속합니다."
   rm -rf "$WORK"
 fi
+
+# Ad-hoc sign so macOS has a code identity to attach the folder permission to.
+codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
 
 # Ask Finder to pick up the new bundle and icon.
 touch "$APP"
